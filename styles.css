@@ -273,3 +273,13 @@ pre.tab-view + .tab-corner { top: 2px; right: 2px; width: 26px; height: 26px; co
 .sync-box { margin-bottom: 6px; }
 .field label { font-size: 13px; color: var(--muted); }
 .link-btn { margin-top: 10px; font-size: 13px; color: var(--muted); text-decoration: underline; padding: 4px 0; }
+
+/* ---------- Klang / Mastering ---------- */
+.klang { margin-top: 12px; padding: 10px 12px; border-radius: 12px; background: var(--bg); border: 1px solid var(--line); display: grid; gap: 8px; }
+.klang-row { display: flex; align-items: center; gap: 10px; }
+.klang-label { font-size: 13px; color: var(--muted); width: 40px; flex: none; }
+.klang-row input[type=range] { flex: 1; accent-color: var(--accent); }
+.klang-val { font-family: var(--mono); font-size: 13px; color: var(--muted); min-width: 38px; text-align: right; }
+.seg-ctrl { flex: 1; display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; padding: 3px; border-radius: 10px; background: var(--surface-2); }
+.seg-ctrl button { padding: 7px 4px; border-radius: 8px; font-size: 14px; font-weight: 650; color: var(--muted); }
+.seg-ctrl button.on { background: var(--accent); color: var(--accent-ink); }

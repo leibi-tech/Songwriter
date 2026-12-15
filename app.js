@@ -226,29 +226,33 @@ const Engine = {
     return out;
   },
 
-  // Spielt alle (nicht stummen) Spuren gleichzeitig. Gibt den Startzeitpunkt zurück.
-  async play(tracks, ownerId, startDelay = 0.08) {
+  // Spielt alle (nicht stummen) Spuren gleichzeitig, optional mit Mastering und ab Position `from` (Sekunden).
+  async play(tracks, ownerId, startDelay = 0.08, master = null, from = 0) {
     this.stopPlayback();
     const ctx = this.ensure();
     const loaded = await this.loadTracks(tracks.filter((t) => !t.muted));
     const t0 = ctx.currentTime + startDelay;
+    const chain = buildMaster(ctx, master);
+    chain.output.connect(ctx.destination);
+    this.chain = chain;
     let end = t0;
     for (const { track, buf } of loaded) {
       const src = ctx.createBufferSource();
       src.buffer = buf;
       const g = ctx.createGain();
-      g.gain.value = track.volume ?? 1;
-      src.connect(g).connect(ctx.destination);
+      g.gain.value = (track.volume ?? 1) * normGain(buf, master);
+      src.connect(g).connect(chain.input);
       const off = (track.offset || 0) / 1000;
-      const when = t0 + Math.max(0, off);
-      const skip = Math.max(0, -off);
+      const when = t0 + Math.max(0, off - from);
+      const skip = Math.max(0, from - off);
       if (skip < buf.duration) {
         src.start(when, skip);
         end = Math.max(end, when + buf.duration - skip);
         this.sources.push(src);
       }
     }
-    this.t0 = t0;
+    if (chain.tail) end += chain.tail;
+    this.t0 = t0 - from;
     this.endAt = end;
     this.playing = true;
     this.ownerId = ownerId;
@@ -259,6 +263,7 @@ const Engine = {
   stopPlayback() {
     for (const s of this.sources) { try { s.stop(); } catch {} }
     this.sources = [];
+    if (this.chain) { const c = this.chain; this.chain = null; setTimeout(() => { try { c.output.disconnect(); } catch {} }, 30); }
     this.playing = false;
   },
 
@@ -373,7 +378,7 @@ const Engine = {
     return { blob, format, buf, offsetMs, duration: data.length / ctx.sampleRate };
   },
 
-  async mixdown(tracks) {
+  async mixdown(tracks, master = null) {
     const loaded = await this.loadTracks(tracks.filter((t) => !t.muted));
     if (!loaded.length) return null;
     const sr = loaded[0].buf.sampleRate;
@@ -382,13 +387,16 @@ const Engine = {
       const off = (track.offset || 0) / 1000;
       len = Math.max(len, Math.max(0, off) + buf.duration - Math.max(0, -off));
     }
+    if (master && master.reverb > 0) len += 1.5; // Hall ausklingen lassen
     const off = new OfflineAudioContext(2, Math.ceil(len * sr) + 1, sr);
+    const chain = buildMaster(off, master);
+    chain.output.connect(off.destination);
     for (const { track, buf } of loaded) {
       const s = off.createBufferSource();
       s.buffer = buf;
       const g = off.createGain();
-      g.gain.value = track.volume ?? 1;
-      s.connect(g).connect(off.destination);
+      g.gain.value = (track.volume ?? 1) * normGain(buf, master);
+      s.connect(g).connect(chain.input);
       const o = (track.offset || 0) / 1000;
       s.start(Math.max(0, o), Math.max(0, -o));
     }
@@ -396,6 +404,97 @@ const Engine = {
     return encodeAudio([out.getChannelData(0), out.getChannelData(1)], sr, 128);
   },
 };
+
+/* ---------------- Mastering ----------------
+   Wird nur beim Abspielen und beim Export angewendet – die Aufnahmen selbst bleiben unverändert.
+   Kette: Pegel angleichen → Trittschall-Filter → EQ → Kompressor → (Hall) → Limiter */
+const MASTER_PRESETS = {
+  roh: null,
+  sanft: { hp: 70, mud: -2, presence: 1.5, air: 2, thr: -20, ratio: 2.5, att: 0.015, rel: 0.2, makeup: 4 },
+  kraeftig: { hp: 90, mud: -3, presence: 3, air: 3.5, thr: -26, ratio: 4, att: 0.008, rel: 0.15, makeup: 7 },
+};
+const DEFAULT_MASTER = { preset: 'sanft', reverb: 15 };
+
+function masterOf(block) { return { ...DEFAULT_MASTER, ...(block.master || {}) }; }
+
+const peakCache = new WeakMap();
+// Lautstärke jeder Spur auf ca. -1 dB Spitze anheben (nur mit Mastering, höchstens 6-fach)
+function normGain(buf, master) {
+  if (!master || !MASTER_PRESETS[master.preset]) return 1;
+  let peak = peakCache.get(buf);
+  if (peak == null) {
+    peak = 0;
+    for (let c = 0; c < buf.numberOfChannels; c++) {
+      const d = buf.getChannelData(c);
+      for (let i = 0; i < d.length; i++) { const a = Math.abs(d[i]); if (a > peak) peak = a; }
+    }
+    peakCache.set(buf, peak);
+  }
+  return peak > 0.001 ? Math.min(6, 0.89 / peak) : 1;
+}
+
+const irCache = new WeakMap();
+// Künstlicher Raum: Rauschen mit exponentiellem Ausklingen (Stereo)
+function reverbImpulse(ctx, secs = 2.2) {
+  if (irCache.has(ctx)) return irCache.get(ctx);
+  const len = Math.floor(ctx.sampleRate * secs);
+  const ir = ctx.createBuffer(2, len, ctx.sampleRate);
+  for (let c = 0; c < 2; c++) {
+    const d = ir.getChannelData(c);
+    let seed = 12345 + c * 777;
+    for (let i = 0; i < len; i++) {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      const noise = seed / 0x3fffffff - 1;
+      d[i] = noise * Math.pow(1 - i / len, 3.2) * (i < ctx.sampleRate * 0.012 ? i / (ctx.sampleRate * 0.012) : 1);
+    }
+  }
+  irCache.set(ctx, ir);
+  return ir;
+}
+
+function buildMaster(ctx, master) {
+  const p = master ? MASTER_PRESETS[master.preset] : null;
+  const wet = master ? Math.max(0, Math.min(100, master.reverb || 0)) / 100 : 0;
+  const input = ctx.createGain();
+  const output = ctx.createGain();
+  let node = input;
+  const add = (n) => { node.connect(n); node = n; return n; };
+  const biquad = (type, freq, gain = 0, Q = 0.7) => { const f = ctx.createBiquadFilter(); f.type = type; f.frequency.value = freq; f.gain.value = gain; f.Q.value = Q; return f; };
+  if (p) {
+    add(biquad('highpass', p.hp, 0, 0.7));
+    add(biquad('peaking', 300, p.mud, 1));
+    add(biquad('peaking', 3000, p.presence, 0.8));
+    add(biquad('highshelf', 9000, p.air));
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = p.thr; comp.ratio.value = p.ratio; comp.knee.value = 8;
+    comp.attack.value = p.att; comp.release.value = p.rel;
+    add(comp);
+    const makeup = ctx.createGain();
+    makeup.gain.value = Math.pow(10, p.makeup / 20);
+    add(makeup);
+  }
+  let tail = 0;
+  if (wet > 0) {
+    const conv = ctx.createConvolver();
+    conv.buffer = reverbImpulse(ctx);
+    const wetGain = ctx.createGain();
+    wetGain.gain.value = wet * 0.4;
+    const sum = ctx.createGain();
+    node.connect(sum);
+    node.connect(conv).connect(wetGain).connect(sum);
+    node = sum;
+    tail = 1.5;
+  }
+  if (p || wet > 0) {
+    const lim = ctx.createDynamicsCompressor();
+    lim.threshold.value = -1.5; lim.knee.value = 0; lim.ratio.value = 20;
+    lim.attack.value = 0.002; lim.release.value = 0.08;
+    add(lim);
+    output.gain.value = 0.9; // knapp 1 dB Reserve, damit der MP3-Export nicht übersteuert
+  }
+  node.connect(output);
+  return { input, output, tail };
+}
 
 const AUDIO_MIME = { mp3: 'audio/mpeg', wav: 'audio/wav' };
 
@@ -1196,7 +1295,7 @@ function renderAudio(b) {
       if (Engine.ownerId === b.id && (Engine.playing || Engine.recording)) { await stopAll(); return; }
       await stopAll();
       if (!b.tracks.length) return;
-      await Engine.play(b.tracks, b.id);
+      await Engine.play(b.tracks, b.id, 0.08, masterOf(b));
       update();
     },
   }, '▶');
@@ -1225,16 +1324,51 @@ function renderAudio(b) {
       h('div', { class: 'hint', style: 'margin:0;max-width:52%' }, b.tracks.length ? 'Nochmal ● = neue Spur über die bisherigen' : 'Tippe ● zum Aufnehmen'),
       time),
     meter,
+    b.tracks.length ? klangControls(b) : null,
     tracksEl,
-    b.tracks.length > 1 ? h('div', { class: 'row', style: 'margin-top:10px' },
+    b.tracks.length ? h('div', { class: 'row', style: 'margin-top:10px' },
       h('button', { class: 'btn small', onclick: async () => {
-        toast('Mix wird erstellt…');
-        const mix = await Engine.mixdown(b.tracks);
+        toast(b.tracks.length > 1 ? 'Mix wird erstellt…' : 'Datei wird erstellt…');
+        const mix = await Engine.mixdown(b.tracks, masterOf(b));
         if (mix) shareOrDownload(mix.blob, `${(current.title || 'Song').replace(/[^\w\- äöüÄÖÜ]/g, '')} - ${b.label}.${mix.format}`);
-      } }, 'Mix exportieren')) : null,
+      } }, b.tracks.length > 1 ? 'Mix exportieren' : 'Exportieren')) : null,
   ].filter(Boolean));
   requestAnimationFrame(update);
   return blockShell(b, `${b.tracks.length} Spur${b.tracks.length === 1 ? '' : 'en'}`, body);
+}
+
+// Klang-Einstellungen (Mastering) eines Aufnahme-Blocks
+function klangControls(b) {
+  const m = masterOf(b);
+  const wrap = h('div', { class: 'klang' });
+  const apply = () => {
+    b.master = { ...m };
+    save();
+    // läuft gerade diese Aufnahme? Dann an derselben Stelle mit neuem Klang weiterspielen
+    if (Engine.ownerId === b.id && Engine.playing && !Engine.recording) {
+      Engine.play(b.tracks, b.id, 0.03, masterOf(b), Engine.elapsed());
+    }
+  };
+  const seg = h('div', { class: 'seg-ctrl', role: 'radiogroup', 'aria-label': 'Klang' });
+  const drawSeg = () => {
+    seg.innerHTML = '';
+    for (const [key, label] of [['roh', 'Roh'], ['sanft', 'Sanft'], ['kraeftig', 'Kräftig']]) {
+      seg.append(h('button', { class: m.preset === key ? 'on' : '', role: 'radio', 'aria-checked': String(m.preset === key),
+        onclick: () => { m.preset = key; drawSeg(); apply(); } }, label));
+    }
+  };
+  drawSeg();
+  const hallVal = h('span', { class: 'klang-val' }, `${m.reverb}%`);
+  let hallTimer = null;
+  const hall = h('input', { type: 'range', min: 0, max: 100, step: 5, value: m.reverb, 'aria-label': 'Hall',
+    oninput: (e) => {
+      m.reverb = +e.target.value; hallVal.textContent = `${m.reverb}%`;
+      clearTimeout(hallTimer); hallTimer = setTimeout(apply, 150);
+    } });
+  wrap.append(
+    h('div', { class: 'klang-row' }, h('span', { class: 'klang-label' }, 'Klang'), seg),
+    h('div', { class: 'klang-row' }, h('span', { class: 'klang-label' }, 'Hall'), hall, hallVal));
+  return wrap;
 }
 
 function renderTrack(b, t, i) {
@@ -1251,7 +1385,7 @@ function renderTrack(b, t, i) {
       h('input', { class: 'track-name', value: t.name, oninput: (e) => { t.name = e.target.value; save(); } }),
       h('span', { class: 'track-dur' }, fmtTime(t.duration)),
       h('button', { class: 'icon-btn', 'aria-label': 'Spur-Optionen', onclick: () => Sheet.menu(t.name, [
-        { label: 'Nur diese Spur anhören', action: async () => { await stopAll(); await Engine.play([{ ...t, muted: false, offset: 0 }], b.id); } },
+        { label: 'Nur diese Spur anhören', action: async () => { await stopAll(); await Engine.play([{ ...t, muted: false, offset: 0 }], b.id, 0.08, masterOf(b)); } },
         { label: 'Timing verschieben', action: () => offsetRow.classList.toggle('hidden') },
         { label: 'Als Datei teilen', action: async () => { const r = await DB.getAudio(t.audioId); if (r) shareOrDownload(r.blob, `${t.name}.${t.format || 'wav'}`); } },
         { label: 'Spur löschen', danger: true, action: () => Sheet.confirm(`„${t.name}“ löschen?`, 'Löschen', async () => {

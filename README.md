@@ -16,6 +16,9 @@ Notiz-App fürs Songschreiben – läuft im Handy-Browser und lässt sich wie ei
     „Mehrere Saiten“ für Griffe in einer Spalte.
   - **Aufnahme** – ● nimmt auf. Nochmal ● nimmt eine **zweite Spur** auf, während die erste läuft (Overdub).
     Pro Spur: stumm, Lautstärke, Timing verschieben, als Datei teilen. „Mix exportieren“ ergibt eine MP3-Datei.
+  - **Klang (Mastering):** *Roh*, *Sanft* oder *Kräftig*, dazu ein *Hall*-Regler. Gleicht die Lautstärke an, filtert Brummen,
+    macht den Klang klarer, verdichtet mit Kompressor und begrenzt Spitzen. Wirkt beim Abspielen und Exportieren,
+    die Aufnahmen selbst bleiben unverändert. Beim Aufnehmen einer 2. Spur läuft die Begleitung ungemastert (exaktes Timing).
 - Teile verschieben, duplizieren, löschen (⋯), Song als Text teilen, Suche auf der Startseite.
 - Alles wird lokal gespeichert und funktioniert offline. Mit **Cloud-Sync** (optional, Supabase) sind Songs,
   Ideen und Aufnahmen auf allen Geräten gleich.
