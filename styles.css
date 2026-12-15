@@ -283,3 +283,4 @@ pre.tab-view + .tab-corner { top: 2px; right: 2px; width: 26px; height: 26px; co
 .seg-ctrl { flex: 1; display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; padding: 3px; border-radius: 10px; background: var(--surface-2); }
 .seg-ctrl button { padding: 7px 4px; border-radius: 8px; font-size: 14px; font-weight: 650; color: var(--muted); }
 .seg-ctrl button.on { background: var(--accent); color: var(--accent-ink); }
+.seg-ctrl button:nth-child(4) { grid-column: 1 / -1; }

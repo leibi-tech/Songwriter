@@ -374,7 +374,7 @@ const Engine = {
     }
     const buf = ctx.createBuffer(1, data.length, ctx.sampleRate);
     buf.copyToChannel(data, 0);
-    const { blob, format } = await encodeAudio([data], ctx.sampleRate, 64);
+    const { blob, format } = await encodeAudio([data], ctx.sampleRate, 128);
     return { blob, format, buf, offsetMs, duration: data.length / ctx.sampleRate };
   },
 
@@ -407,30 +407,62 @@ const Engine = {
 
 /* ---------------- Mastering ----------------
    Wird nur beim Abspielen und beim Export angewendet – die Aufnahmen selbst bleiben unverändert.
-   Kette: Pegel angleichen → Trittschall-Filter → EQ → Kompressor → (Hall) → Limiter */
+   Kette: Pegel angleichen → Trittschall-Filter → EQ → (De-Esser) → Kompressor → (Sättigung) → (Hall) → Limiter */
 const MASTER_PRESETS = {
   roh: null,
   sanft: { hp: 70, mud: -2, presence: 1.5, air: 2, thr: -20, ratio: 2.5, att: 0.015, rel: 0.2, makeup: 4 },
   kraeftig: { hp: 90, mud: -3, presence: 3, air: 3.5, thr: -26, ratio: 4, att: 0.008, rel: 0.15, makeup: 7 },
+  // Gitarre + Gesang über das Handy-Mikro: Lautheit statt Spitze angleichen, zwei sanfte Kompressoren
+  // hintereinander (kein Pumpen), De-Esser, leichte Sättigung, Hall mit Vorverzögerung und ohne Bässe.
+  duo: {
+    hp: 80, body: 2, mud: -3, presence: 1.5, air: 3,
+    loud: 0.1,              // Ziel-Lautheit jeder Spur (RMS, ca. -20 dB)
+    deess: -32,             // Schwelle für das Band über 5,5 kHz
+    comps: [                // [Schwelle, Verhältnis, Attack, Release]
+      [-24, 2, 0.03, 0.3],  // gleicht langsam aus
+      [-14, 3, 0.005, 0.12], // fängt Spitzen ab
+    ],
+    makeup: 7, drive: 1.5, hallClean: true,
+  },
 };
-const DEFAULT_MASTER = { preset: 'sanft', reverb: 15 };
+const DEFAULT_MASTER = { preset: 'duo', reverb: 15 };
 
 function masterOf(block) { return { ...DEFAULT_MASTER, ...(block.master || {}) }; }
 
-const peakCache = new WeakMap();
-// Lautstärke jeder Spur auf ca. -1 dB Spitze anheben (nur mit Mastering, höchstens 6-fach)
-function normGain(buf, master) {
-  if (!master || !MASTER_PRESETS[master.preset]) return 1;
-  let peak = peakCache.get(buf);
-  if (peak == null) {
-    peak = 0;
-    for (let c = 0; c < buf.numberOfChannels; c++) {
-      const d = buf.getChannelData(c);
-      for (let i = 0; i < d.length; i++) { const a = Math.abs(d[i]); if (a > peak) peak = a; }
-    }
-    peakCache.set(buf, peak);
+const levelCache = new WeakMap();
+// Spitze und Lautheit (RMS ohne Pausen) einer Spur messen
+function levelOf(buf) {
+  let lv = levelCache.get(buf);
+  if (lv) return lv;
+  let peak = 0;
+  for (let c = 0; c < buf.numberOfChannels; c++) {
+    const d = buf.getChannelData(c);
+    for (let i = 0; i < d.length; i++) { const a = Math.abs(d[i]); if (a > peak) peak = a; }
   }
-  return peak > 0.001 ? Math.min(6, 0.89 / peak) : 1;
+  const d = buf.getChannelData(0);
+  const step = Math.max(1, Math.floor(buf.sampleRate * 0.05));
+  const blocks = [];
+  for (let i = 0; i + step <= d.length; i += step) {
+    let sum = 0;
+    for (let j = i; j < i + step; j++) sum += d[j] * d[j];
+    if (sum / step > 1e-5) blocks.push(sum / step); // Stille zählt nicht
+  }
+  const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0);
+  const all = mean(blocks);
+  const rms = Math.sqrt(mean(blocks.filter((b) => b > all * 0.1))); // leise Stellen (Pausen, Ausklang) weglassen
+  lv = { peak, rms };
+  levelCache.set(buf, lv);
+  return lv;
+}
+
+// Lautstärke jeder Spur angleichen (nur mit Mastering): je nach Preset auf gleiche Lautheit oder auf ca. -1 dB Spitze
+function normGain(buf, master) {
+  const p = master ? MASTER_PRESETS[master.preset] : null;
+  if (!p) return 1;
+  const { peak, rms } = levelOf(buf);
+  if (peak <= 0.001) return 1;
+  if (p.loud && rms > 0) return Math.min(8, p.loud / rms, 2 / peak);
+  return Math.min(6, 0.89 / peak);
 }
 
 const irCache = new WeakMap();
@@ -460,18 +492,45 @@ function buildMaster(ctx, master) {
   let node = input;
   const add = (n) => { node.connect(n); node = n; return n; };
   const biquad = (type, freq, gain = 0, Q = 0.7) => { const f = ctx.createBiquadFilter(); f.type = type; f.frequency.value = freq; f.gain.value = gain; f.Q.value = Q; return f; };
+  const gainDb = (db) => { const g = ctx.createGain(); g.gain.value = Math.pow(10, db / 20); return g; };
+  const comp = (thr, ratio, att, rel, knee = 0) => {
+    const c = ctx.createDynamicsCompressor();
+    c.threshold.value = thr; c.ratio.value = ratio; c.knee.value = knee; c.attack.value = att; c.release.value = rel;
+    return c;
+  };
+  // Der Browser-Kompressor macht von sich aus lauter (bei Knie 0 genau um diesen Wert) – das hebt dies wieder auf.
+  const neutral = (thr, ratio) => gainDb(0.6 * thr * (1 - 1 / ratio));
   if (p) {
     add(biquad('highpass', p.hp, 0, 0.7));
+    if (p.body) add(biquad('peaking', 110, p.body, 0.9));
     add(biquad('peaking', 300, p.mud, 1));
     add(biquad('peaking', 3000, p.presence, 0.8));
     add(biquad('highshelf', 9000, p.air));
-    const comp = ctx.createDynamicsCompressor();
-    comp.threshold.value = p.thr; comp.ratio.value = p.ratio; comp.knee.value = 8;
-    comp.attack.value = p.att; comp.release.value = p.rel;
-    add(comp);
-    const makeup = ctx.createGain();
-    makeup.gain.value = Math.pow(10, p.makeup / 20);
-    add(makeup);
+  }
+  if (p && p.deess) {
+    // De-Esser: nur das Band über 5,5 kHz wird bei scharfen S-Lauten kurz leiser
+    const src = node;
+    const sum = ctx.createGain();
+    const band = (type, thr, ratio) => {
+      const c = comp(thr, ratio, 0.001, 0.06);
+      src.connect(biquad(type, 5500, 0, -3.01)).connect(biquad(type, 5500, 0, -3.01)).connect(c).connect(neutral(thr, ratio)).connect(sum);
+    };
+    band('lowpass', 0, 1); // bleibt unverändert, hat aber dieselbe Laufzeit wie das obere Band
+    band('highpass', p.deess, 6);
+    node = sum;
+  }
+  if (p && p.comps) {
+    for (const [thr, ratio, att, rel] of p.comps) { add(comp(thr, ratio, att, rel)); add(neutral(thr, ratio)); }
+    add(gainDb(p.makeup));
+    // leichte Sättigung: rundet Spitzen weich ab und gibt Wärme und Druck
+    const shaper = ctx.createWaveShaper();
+    const curve = new Float32Array(2049);
+    for (let i = 0; i < curve.length; i++) curve[i] = Math.tanh(p.drive * (i / 1024 - 1)) / Math.tanh(p.drive);
+    shaper.curve = curve; shaper.oversample = '4x';
+    add(shaper);
+  } else if (p) {
+    add(comp(p.thr, p.ratio, p.att, p.rel, 8));
+    add(gainDb(p.makeup));
   }
   let tail = 0;
   if (wet > 0) {
@@ -481,7 +540,14 @@ function buildMaster(ctx, master) {
     wetGain.gain.value = wet * 0.4;
     const sum = ctx.createGain();
     node.connect(sum);
-    node.connect(conv).connect(wetGain).connect(sum);
+    if (p && p.hallClean) {
+      // Hall setzt leicht verzögert ein und bekommt keine Bässe und keine scharfen Höhen: die Stimme bleibt vorne
+      const pre = ctx.createDelay(0.1);
+      pre.delayTime.value = 0.025;
+      node.connect(pre).connect(biquad('highpass', 250, 0, -3.01)).connect(biquad('lowpass', 7000, 0, -3.01)).connect(conv).connect(wetGain).connect(sum);
+    } else {
+      node.connect(conv).connect(wetGain).connect(sum);
+    }
     node = sum;
     tail = 1.5;
   }
@@ -498,7 +564,7 @@ function buildMaster(ctx, master) {
 
 const AUDIO_MIME = { mp3: 'audio/mpeg', wav: 'audio/wav' };
 
-// Aufnahme als MP3 speichern (ca. 0,5 MB/Minute statt 5 MB als WAV). Fällt bei Problemen auf WAV zurück.
+// Aufnahme als MP3 speichern (ca. 1 MB/Minute statt 5 MB als WAV). Fällt bei Problemen auf WAV zurück.
 let mp3Worker = null;
 function encodeAudio(channels, sampleRate, kbps) {
   const wav = () => ({ blob: encodeWav(channels, sampleRate), format: 'wav' });
@@ -1352,7 +1418,7 @@ function klangControls(b) {
   const seg = h('div', { class: 'seg-ctrl', role: 'radiogroup', 'aria-label': 'Klang' });
   const drawSeg = () => {
     seg.innerHTML = '';
-    for (const [key, label] of [['roh', 'Roh'], ['sanft', 'Sanft'], ['kraeftig', 'Kräftig']]) {
+    for (const [key, label] of [['roh', 'Roh'], ['sanft', 'Sanft'], ['kraeftig', 'Kräftig'], ['duo', 'Gitarre + Gesang']]) {
       seg.append(h('button', { class: m.preset === key ? 'on' : '', role: 'radio', 'aria-checked': String(m.preset === key),
         onclick: () => { m.preset = key; drawSeg(); apply(); } }, label));
     }
