@@ -197,6 +197,7 @@ pre.tab-view + .tab-corner { top: 2px; right: 2px; width: 26px; height: 26px; co
 .round.rec.active { animation: pulse 1.1s infinite; }
 .round.play.active { background: var(--ok); color: #0c2416; border: 0; }
 @keyframes pulse { 50% { box-shadow: 0 0 0 8px color-mix(in srgb, var(--rec) 25%, transparent); } }
+.seek { display: block; width: 100%; margin-top: 10px; accent-color: var(--accent); }
 .meter { height: 6px; border-radius: 3px; background: var(--bg); overflow: hidden; margin-top: 10px; }
 .meter > div { height: 100%; width: 0; background: var(--rec); transition: width 60ms linear; }
 .tracks { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin-top: 12px; }

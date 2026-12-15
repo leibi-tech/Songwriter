@@ -233,14 +233,20 @@ const Engine = {
     const loaded = await this.loadTracks(tracks.filter((t) => !t.muted));
     const t0 = ctx.currentTime + startDelay;
     const chain = buildMaster(ctx, master);
+    const vols = mixVolumes(loaded.map((l) => l.track));
+    this.live = { outBase: chain.output.gain.value, out: chain.output, gains: [] };
+    chain.output.gain.value *= vols.post;
     chain.output.connect(ctx.destination);
     this.chain = chain;
+    this.current = { tracks, ownerId, master };
     let end = t0;
     for (const { track, buf } of loaded) {
       const src = ctx.createBufferSource();
       src.buffer = buf;
       const g = ctx.createGain();
-      g.gain.value = (track.volume ?? 1) * normGain(buf, master);
+      const norm = normGain(buf, master);
+      g.gain.value = vols.pre(track) * norm;
+      this.live.gains.push({ id: track.id, track, g, norm });
       src.connect(g).connect(chain.input);
       const off = (track.offset || 0) / 1000;
       const when = t0 + Math.max(0, off - from);
@@ -263,8 +269,27 @@ const Engine = {
   stopPlayback() {
     for (const s of this.sources) { try { s.stop(); } catch {} }
     this.sources = [];
-    if (this.chain) { const c = this.chain; this.chain = null; setTimeout(() => { try { c.output.disconnect(); } catch {} }, 30); }
+    if (this.chain) { const c = this.chain; this.chain = null; setTimeout(() => { try { c.output.disconnect(); c.stop(); } catch {} }, 30); }
+    this.live = null;
     this.playing = false;
+  },
+
+  // Läuft gerade etwas? Dann an Position `from` (Sekunden) weiterspielen, optional mit neuem Klang.
+  replay(from, master) {
+    const c = this.current;
+    if (!c || !this.playing || this.recording) return;
+    return this.play(c.tracks, c.ownerId, 0.03, master === undefined ? c.master : master, Math.max(0, from));
+  },
+
+  // Lautstärke-Regler wirken sofort, auch während des Abspielens
+  setVolumes(tracks) {
+    const lv = this.live;
+    if (!lv || !this.playing) return;
+    for (const e of lv.gains) { const t = tracks.find((x) => x.id === e.id); if (t) e.track.volume = t.volume; }
+    const vols = mixVolumes(lv.gains.map((e) => e.track));
+    const now = this.ctx.currentTime;
+    for (const e of lv.gains) e.g.gain.setTargetAtTime(vols.pre(e.track) * e.norm, now, 0.02);
+    lv.out.gain.setTargetAtTime(lv.outBase * vols.post, now, 0.02);
   },
 
   _loop() {
@@ -390,12 +415,14 @@ const Engine = {
     if (master && master.reverb > 0) len += 1.5; // Hall ausklingen lassen
     const off = new OfflineAudioContext(2, Math.ceil(len * sr) + 1, sr);
     const chain = buildMaster(off, master);
+    const vols = mixVolumes(loaded.map((l) => l.track));
+    chain.output.gain.value *= vols.post;
     chain.output.connect(off.destination);
     for (const { track, buf } of loaded) {
       const s = off.createBufferSource();
       s.buffer = buf;
       const g = off.createGain();
-      g.gain.value = (track.volume ?? 1) * normGain(buf, master);
+      g.gain.value = vols.pre(track) * normGain(buf, master);
       s.connect(g).connect(chain.input);
       const o = (track.offset || 0) / 1000;
       s.start(Math.max(0, o), Math.max(0, -o));
@@ -425,9 +452,17 @@ const MASTER_PRESETS = {
     makeup: 7, drive: 1.5, hallClean: true,
   },
 };
-const DEFAULT_MASTER = { preset: 'duo', reverb: 15 };
+const DEFAULT_MASTER = { preset: 'duo', reverb: 15, tape: 0 };
 
 function masterOf(block) { return { ...DEFAULT_MASTER, ...(block.master || {}) }; }
+
+// Lautstärke-Regler: Das Verhältnis der Spuren wirkt vor dem Mastering, die Gesamtlautstärke danach.
+// Sonst würde der Kompressor eine leiser gestellte Spur einfach wieder lauter machen.
+function mixVolumes(tracks) {
+  const max = Math.max(0, ...tracks.map((t) => t.volume ?? 1));
+  const post = Math.min(1, max);
+  return { post, pre: (t) => (post > 0 ? (t.volume ?? 1) / post : 0) };
+}
 
 const levelCache = new WeakMap();
 // Spitze und Lautheit (RMS ohne Pausen) einer Spur messen
@@ -487,6 +522,8 @@ function reverbImpulse(ctx, secs = 2.2) {
 function buildMaster(ctx, master) {
   const p = master ? MASTER_PRESETS[master.preset] : null;
   const wet = master ? Math.max(0, Math.min(100, master.reverb || 0)) / 100 : 0;
+  const tape = master ? Math.max(0, Math.min(100, master.tape || 0)) / 100 : 0;
+  const oscs = [];
   const input = ctx.createGain();
   const output = ctx.createGain();
   let node = input;
@@ -551,7 +588,32 @@ function buildMaster(ctx, master) {
     node = sum;
     tail = 1.5;
   }
-  if (p || wet > 0) {
+  if (tape > 0) {
+    // Tonband: Bandsättigung, etwas mehr Bass, weichere Höhen und leichtes Leiern – alles abhängig von der Stärke
+    const k = 0.5 + 3.5 * tape;
+    const shaper = ctx.createWaveShaper();
+    const curve = new Float32Array(2049);
+    const level = 0.5 * k / Math.tanh(0.5 * k); // mittlere Lautstärke bleibt etwa gleich, Spitzen werden weich gestaucht
+    for (let i = 0; i < curve.length; i++) curve[i] = Math.tanh(k * (i / 1024 - 1)) / k * level;
+    shaper.curve = curve; shaper.oversample = '4x';
+    add(biquad('peaking', 80, 3 * tape, 1));
+    add(shaper);
+    add(biquad('lowpass', 18000 * Math.pow(7000 / 18000, tape), 0, -3.01));
+    const wobble = ctx.createDelay(0.05);
+    wobble.delayTime.value = 0.01;
+    const amount = Math.pow(tape, 1.5);
+    for (const [hz, secs] of [[0.6, 0.00066], [6.5, 0.00002]]) { // langsames Leiern + schnelles Flattern
+      const osc = ctx.createOscillator();
+      osc.frequency.value = hz;
+      const depth = ctx.createGain();
+      depth.gain.value = secs * amount;
+      osc.connect(depth).connect(wobble.delayTime);
+      osc.start();
+      oscs.push(osc);
+    }
+    add(wobble);
+  }
+  if (p || wet > 0 || tape > 0) {
     const lim = ctx.createDynamicsCompressor();
     lim.threshold.value = -1.5; lim.knee.value = 0; lim.ratio.value = 20;
     lim.attack.value = 0.002; lim.release.value = 0.08;
@@ -559,7 +621,7 @@ function buildMaster(ctx, master) {
     output.gain.value = 0.9; // knapp 1 dB Reserve, damit der MP3-Export nicht übersteuert
   }
   node.connect(output);
-  return { input, output, tail };
+  return { input, output, tail, stop: () => oscs.forEach((o) => { try { o.stop(); } catch {} }) };
 }
 
 const AUDIO_MIME = { mp3: 'audio/mpeg', wav: 'audio/wav' };
@@ -1355,13 +1417,27 @@ function renderAudio(b) {
       update();
     },
   }, '●');
+  // Position: ziehen, um in der Aufnahme zu springen (spielt dort weiter bzw. startet dort)
+  let seekPos = 0;
+  let dragging = false;
+  const total = () => Math.max(0.1, ...b.tracks.filter((t) => !t.muted).map((t) => (t.offset || 0) / 1000 + (t.duration || 0)));
+  const seek = h('input', { class: 'seek', type: 'range', min: 0, max: total(), step: 0.05, value: 0, 'aria-label': 'Position',
+    oninput: (e) => { dragging = true; time.textContent = fmtTime(+e.target.value); },
+    onchange: (e) => {
+      dragging = false;
+      const pos = +e.target.value;
+      if (Engine.ownerId === b.id && Engine.playing && !Engine.recording) Engine.replay(pos);
+      else seekPos = pos;
+    } });
   const playBtn = h('button', {
     class: 'round play', 'aria-label': 'Abspielen',
     onclick: async () => {
       if (Engine.ownerId === b.id && (Engine.playing || Engine.recording)) { await stopAll(); return; }
       await stopAll();
       if (!b.tracks.length) return;
-      await Engine.play(b.tracks, b.id, 0.08, masterOf(b));
+      const from = seekPos < total() - 0.2 ? seekPos : 0;
+      seekPos = 0;
+      await Engine.play(b.tracks, b.id, 0.08, masterOf(b), from);
       update();
     },
   }, '▶');
@@ -1376,7 +1452,13 @@ function renderAudio(b) {
     playBtn.classList.toggle('active', isPlay);
     playBtn.textContent = isPlay ? '■' : '▶';
     playBtn.disabled = !b.tracks.length || isRec;
-    time.textContent = mine ? fmtTime(Engine.elapsed()) : '0:00.0';
+    seek.disabled = isRec;
+    if (!dragging) {
+      const pos = isPlay ? Engine.elapsed() : seekPos;
+      seek.max = total();
+      seek.value = Math.min(pos, +seek.max);
+      time.textContent = isRec ? fmtTime(Engine.elapsed()) : fmtTime(pos);
+    }
     meter.classList.toggle('hidden', !isRec);
     if (isRec) meterBar.style.width = Math.round(Engine.level * 100) + '%';
   };
@@ -1389,6 +1471,7 @@ function renderAudio(b) {
     h('div', { class: 'transport' }, recBtn, playBtn,
       h('div', { class: 'hint', style: 'margin:0;max-width:52%' }, b.tracks.length ? 'Nochmal ● = neue Spur über die bisherigen' : 'Tippe ● zum Aufnehmen'),
       time),
+    b.tracks.length ? seek : null,
     meter,
     b.tracks.length ? klangControls(b) : null,
     tracksEl,
@@ -1411,9 +1494,7 @@ function klangControls(b) {
     b.master = { ...m };
     save();
     // läuft gerade diese Aufnahme? Dann an derselben Stelle mit neuem Klang weiterspielen
-    if (Engine.ownerId === b.id && Engine.playing && !Engine.recording) {
-      Engine.play(b.tracks, b.id, 0.03, masterOf(b), Engine.elapsed());
-    }
+    if (Engine.ownerId === b.id) Engine.replay(Engine.elapsed(), masterOf(b));
   };
   const seg = h('div', { class: 'seg-ctrl', role: 'radiogroup', 'aria-label': 'Klang' });
   const drawSeg = () => {
@@ -1431,9 +1512,17 @@ function klangControls(b) {
       m.reverb = +e.target.value; hallVal.textContent = `${m.reverb}%`;
       clearTimeout(hallTimer); hallTimer = setTimeout(apply, 150);
     } });
+  const tapeVal = h('span', { class: 'klang-val' }, `${m.tape}%`);
+  let tapeTimer = null;
+  const tape = h('input', { type: 'range', min: 0, max: 100, step: 5, value: m.tape, 'aria-label': 'Tonband',
+    oninput: (e) => {
+      m.tape = +e.target.value; tapeVal.textContent = `${m.tape}%`;
+      clearTimeout(tapeTimer); tapeTimer = setTimeout(apply, 150);
+    } });
   wrap.append(
     h('div', { class: 'klang-row' }, h('span', { class: 'klang-label' }, 'Klang'), seg),
-    h('div', { class: 'klang-row' }, h('span', { class: 'klang-label' }, 'Hall'), hall, hallVal));
+    h('div', { class: 'klang-row' }, h('span', { class: 'klang-label' }, 'Hall'), hall, hallVal),
+    h('div', { class: 'klang-row' }, h('span', { class: 'klang-label' }, 'Band'), tape, tapeVal));
   return wrap;
 }
 
@@ -1445,7 +1534,7 @@ function renderTrack(b, t, i) {
     h('span', {}, 'Versatz'),
     h('input', { type: 'range', min: -1000, max: 1000, step: 5, value: t.offset || 0, oninput: (e) => { t.offset = +e.target.value; offVal.textContent = t.offset + ' ms'; save(); } }),
     offVal);
-  const muteBtn = h('button', { class: 'mute' + (t.muted ? ' on' : ''), onclick: () => { t.muted = !t.muted; muteBtn.classList.toggle('on', t.muted); save(); } }, 'M');
+  const muteBtn = h('button', { class: 'mute' + (t.muted ? ' on' : ''), onclick: () => { t.muted = !t.muted; muteBtn.classList.toggle('on', t.muted); save(); if (Engine.ownerId === b.id) Engine.replay(Engine.elapsed()); } }, 'M');
   return h('div', { class: 'track' },
     h('div', { class: 'track-top' },
       h('input', { class: 'track-name', value: t.name, oninput: (e) => { t.name = e.target.value; save(); } }),
@@ -1465,7 +1554,7 @@ function renderTrack(b, t, i) {
     h('div', { class: 'track-ctrl' },
       muteBtn,
       h('span', { style: 'font-size:13px;color:var(--muted)' }, 'Vol'),
-      h('input', { type: 'range', min: 0, max: 1.5, step: 0.01, value: t.volume ?? 1, oninput: (e) => { t.volume = +e.target.value; save(); } })),
+      h('input', { type: 'range', min: 0, max: 1.5, step: 0.01, value: t.volume ?? 1, oninput: (e) => { t.volume = +e.target.value; save(); if (Engine.ownerId === b.id) Engine.setVolumes(b.tracks); } })),
     offsetRow);
 }
 
