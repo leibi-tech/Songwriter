@@ -15,8 +15,8 @@ Notiz-App fürs Songschreiben – läuft im Handy-Browser und lässt sich wie ei
   - **Gitarren-Tab** – frei editierbar oder per Eingabehilfe: Saite wählen, Bund antippen.
     „Mehrere Saiten“ für Griffe in einer Spalte.
   - **Aufnahme** – ● nimmt auf. Nochmal ● nimmt eine **zweite Spur** auf, während die erste läuft (Overdub).
-    Pro Spur: stumm, Lautstärke, Timing verschieben, als Datei teilen. „Mix exportieren“ ergibt eine MP3-Datei.
-  - **Klang (Mastering):** *Roh*, *Sanft*, *Kräftig* oder *Gitarre + Gesang* (Standard, abgestimmt auf Aufnahmen mit dem Handy-Mikro), dazu ein *Hall*-Regler. Gleicht die Lautstärke an, filtert Brummen,
+    Mit dem Positions-Regler springst du an eine Stelle. Pro Spur: stumm, Lautstärke, Timing verschieben, als Datei teilen. „Mix exportieren“ ergibt eine MP3-Datei.
+  - **Klang (Mastering):** *Roh*, *Sanft*, *Kräftig* oder *Gitarre + Gesang* (Standard, abgestimmt auf Aufnahmen mit dem Handy-Mikro), dazu Regler für *Hall* und *Band* (Tonband-Effekt: Sättigung, weichere Höhen, leichtes Leiern). Gleicht die Lautstärke an, filtert Brummen,
     macht den Klang klarer, verdichtet mit Kompressor und begrenzt Spitzen. Wirkt beim Abspielen und Exportieren,
     die Aufnahmen selbst bleiben unverändert. Beim Aufnehmen einer 2. Spur läuft die Begleitung ungemastert (exaktes Timing).
 - Teile verschieben, duplizieren, löschen (⋯), Song als Text teilen, Suche auf der Startseite.
