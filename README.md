@@ -16,7 +16,7 @@ Notiz-App fürs Songschreiben – läuft im Handy-Browser und lässt sich wie ei
     „Mehrere Saiten“ für Griffe in einer Spalte.
   - **Aufnahme** – ● nimmt auf. Nochmal ● nimmt eine **zweite Spur** auf, während die erste läuft (Overdub).
     Pro Spur: stumm, Lautstärke, Timing verschieben, als Datei teilen. „Mix exportieren“ ergibt eine MP3-Datei.
-  - **Klang (Mastering):** *Roh*, *Sanft* oder *Kräftig*, dazu ein *Hall*-Regler. Gleicht die Lautstärke an, filtert Brummen,
+  - **Klang (Mastering):** *Roh*, *Sanft*, *Kräftig* oder *Gitarre + Gesang* (Standard, abgestimmt auf Aufnahmen mit dem Handy-Mikro), dazu ein *Hall*-Regler. Gleicht die Lautstärke an, filtert Brummen,
     macht den Klang klarer, verdichtet mit Kompressor und begrenzt Spitzen. Wirkt beim Abspielen und Exportieren,
     die Aufnahmen selbst bleiben unverändert. Beim Aufnehmen einer 2. Spur läuft die Begleitung ungemastert (exaktes Timing).
 - Teile verschieben, duplizieren, löschen (⋯), Song als Text teilen, Suche auf der Startseite.
@@ -45,7 +45,7 @@ Die Seite am Handy öffnen → Teilen → **Zum Home-Bildschirm**.
 
 ## Cloud-Sync einrichten (einmalig, ca. 10 Minuten)
 
-Der Sync läuft über [Supabase](https://supabase.com). Die Gratis-Stufe reicht: 500 MB Datenbank und 1 GB für Aufnahmen. Aufnahmen werden als MP3 gespeichert (ca. 0,5 MB/Minute), 1 GB reicht also für über 30 Stunden.
+Der Sync läuft über [Supabase](https://supabase.com). Die Gratis-Stufe reicht: 500 MB Datenbank und 1 GB für Aufnahmen. Aufnahmen werden als MP3 gespeichert (ca. 1 MB/Minute), 1 GB reicht also für rund 17 Stunden.
 
 Für dieses Repo ist die Verbindung in `config.js` bereits eingetragen.
 
